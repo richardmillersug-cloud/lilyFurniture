@@ -1,0 +1,10 @@
+{
+  "projects": {
+    "default": "lily-furniture",
+    "development": "lily-furniture",
+    "staging": "lily-furniture",
+    "production": "lily-furniture"
+  },
+  "targets": {},
+  "etags": {}
+}

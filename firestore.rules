@@ -1,0 +1,356 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ─── Helpers ───────────────────────────────────────────────
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function uid() {
+      return request.auth.uid;
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(uid())).data;
+    }
+
+    function userExists() {
+      return exists(/databases/$(database)/documents/users/$(uid()));
+    }
+
+    function isActiveUser() {
+      return isSignedIn() && userExists() && userDoc().status == 'active';
+    }
+
+    function hasRole(role) {
+      return isActiveUser()
+        && 'roles' in userDoc()
+        && userDoc().roles is list
+        && userDoc().roles.hasAny([role]);
+    }
+
+    function isSuperAdmin() {
+      return hasRole('super_admin');
+    }
+
+    function isAdmin() {
+      return isSuperAdmin() || hasRole('admin');
+    }
+
+    function hasPermission(permission) {
+      return isActiveUser()
+        && (
+          isSuperAdmin()
+          || (
+            'permissions' in userDoc()
+            && userDoc().permissions is list
+            && userDoc().permissions.hasAny([permission])
+          )
+          // Role catalog fallback — keep access if stored profile permissions are stale
+          || ((hasRole('cashier') || hasRole('sales')) && permission in [
+            'customers:read', 'customers:write', 'products:read', 'categories:read',
+            'quotations:read', 'quotations:write', 'quotations:create',
+            'proforma_invoices:read', 'proforma_invoices:write',
+            'sales_orders:read', 'sales_orders:create', 'sales_orders:write',
+            'payments:read', 'payments:write',
+            'receipts:read', 'receipts:write',
+            'installment_plans:read', 'installment_plans:write',
+            'cash_closes:read', 'cash_closes:write',
+            'branches:read'
+          ])
+          || (hasRole('store_manager') && permission in [
+            'products:read', 'products:write',
+            'categories:read', 'categories:write',
+            'inventory:read', 'inventory:write',
+            'stock_transactions:read', 'stock_transactions:write',
+            'purchases:read', 'purchases:write',
+            'branches:read', 'customers:read',
+            'suppliers:read', 'suppliers:write',
+            'sales_orders:read', 'sales_orders:write', 'sales_orders:create',
+            'payments:read', 'payments:write',
+            'cash_closes:read', 'cash_closes:write',
+            'reports:read'
+          ])
+        );
+    }
+
+    function auditFieldsOnCreate() {
+      return request.resource.data.keys().hasAll([
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ])
+        && request.resource.data.createdBy == uid()
+        && request.resource.data.updatedBy == uid();
+    }
+
+    function auditFieldsOnUpdate() {
+      return request.resource.data.updatedBy == uid()
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.createdBy == resource.data.createdBy;
+    }
+
+    // Setup lock: once company settings exist and setupComplete is true,
+    // only Super Admins may change bootstrap-related settings.
+    function setupComplete() {
+      return exists(/databases/$(database)/documents/settings/company)
+        && get(/databases/$(database)/documents/settings/company).data.setupComplete == true;
+    }
+
+    // ─── users ─────────────────────────────────────────────────
+
+    match /users/{userId} {
+      allow read: if isSignedIn()
+        && (uid() == userId || hasPermission('users:read'));
+
+      // First Super Admin bootstrap (no company settings yet)
+      allow create: if isSignedIn()
+        && uid() == userId
+        && !setupComplete()
+        && request.resource.data.roles.hasOnly(['super_admin'])
+        && auditFieldsOnCreate();
+
+      allow create: if hasPermission('users:write')
+        && auditFieldsOnCreate()
+        && (
+          isSuperAdmin()
+          || !(request.resource.data.roles is list
+            && request.resource.data.roles.hasAny(['super_admin']))
+        );
+
+      allow update: if hasPermission('users:write')
+        && auditFieldsOnUpdate()
+        && (
+          isSuperAdmin()
+          || !(
+            (request.resource.data.roles is list
+              && request.resource.data.roles.hasAny(['super_admin']))
+            || (resource.data.roles is list
+              && resource.data.roles.hasAny(['super_admin']))
+          )
+        );
+
+      // Users may update limited own profile fields
+      allow update: if isSignedIn()
+        && uid() == userId
+        && auditFieldsOnUpdate()
+        && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['displayName', 'phone', 'updatedAt', 'updatedBy']);
+
+      // Super Admin / users:write may set their own branch assignment
+      allow update: if isSignedIn()
+        && uid() == userId
+        && auditFieldsOnUpdate()
+        && (isSuperAdmin() || hasPermission('users:write'))
+        && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['branchIds', 'updatedAt', 'updatedBy']);
+
+      allow delete: if hasPermission('users:delete') && isSuperAdmin();
+    }
+
+    // ─── roles ─────────────────────────────────────────────────
+
+    match /roles/{roleId} {
+      allow read: if hasPermission('roles:read') || hasPermission('users:read')
+        || (isSignedIn() && !setupComplete());
+
+      // Bootstrap seed before setup is locked
+      allow create: if isSignedIn()
+        && !setupComplete()
+        && auditFieldsOnCreate()
+        && request.resource.data.isSystem == true;
+
+      allow create, update: if isSuperAdmin() && (
+        (request.method == 'create' && auditFieldsOnCreate())
+        || (request.method == 'update' && auditFieldsOnUpdate())
+      );
+      allow delete: if isSuperAdmin();
+    }
+
+    // ─── permissions ───────────────────────────────────────────
+
+    match /permissions/{permissionId} {
+      allow read: if hasPermission('permissions:read') || isAdmin()
+        || (isSignedIn() && !setupComplete());
+
+      allow create: if isSignedIn()
+        && !setupComplete()
+        && auditFieldsOnCreate();
+
+      allow create, update: if isSuperAdmin() && (
+        (request.method == 'create' && auditFieldsOnCreate())
+        || (request.method == 'update' && auditFieldsOnUpdate())
+      );
+      allow delete: if isSuperAdmin();
+    }
+
+    // ─── branches ──────────────────────────────────────────────
+
+    match /branches/{branchId} {
+      allow read: if hasPermission('branches:read');
+      allow create: if hasPermission('branches:write') && auditFieldsOnCreate();
+      allow update: if hasPermission('branches:write') && auditFieldsOnUpdate();
+      allow delete: if isAdmin() && hasPermission('branches:write');
+    }
+
+    // ─── customers ─────────────────────────────────────────────
+
+    match /customers/{customerId} {
+      allow read: if hasPermission('customers:read');
+      allow create: if hasPermission('customers:write') && auditFieldsOnCreate();
+      allow update: if hasPermission('customers:write') && auditFieldsOnUpdate();
+      allow delete: if isAdmin() && hasPermission('customers:write');
+    }
+
+    // ─── suppliers ─────────────────────────────────────────────
+
+    match /suppliers/{supplierId} {
+      allow read: if hasPermission('suppliers:read');
+      allow create: if hasPermission('suppliers:write') && auditFieldsOnCreate();
+      allow update: if hasPermission('suppliers:write') && auditFieldsOnUpdate();
+      allow delete: if isAdmin() && hasPermission('suppliers:write');
+    }
+
+    // ─── purchases ─────────────────────────────────────────────
+
+    match /purchases/{purchaseId} {
+      allow read: if hasPermission('purchases:read');
+      allow create: if hasPermission('purchases:write') && auditFieldsOnCreate();
+      allow update: if hasPermission('purchases:write') && auditFieldsOnUpdate();
+      allow delete: if isAdmin() && hasPermission('purchases:write');
+    }
+
+    // ─── products ──────────────────────────────────────────────
+
+    match /products/{productId} {
+      allow read: if hasPermission('products:read');
+      allow create: if hasPermission('products:write') && auditFieldsOnCreate();
+      allow update: if hasPermission('products:write') && auditFieldsOnUpdate();
+      allow delete: if isAdmin() && hasPermission('products:write');
+    }
+
+    // ─── categories ────────────────────────────────────────────
+
+    match /categories/{categoryId} {
+      allow read: if hasPermission('categories:read') || hasPermission('products:read');
+      allow create: if hasPermission('categories:write') && auditFieldsOnCreate();
+      allow update: if hasPermission('categories:write') && auditFieldsOnUpdate();
+      allow delete: if isAdmin() && hasPermission('categories:write');
+    }
+
+    // ─── inventory ─────────────────────────────────────────────
+
+    match /inventory/{inventoryId} {
+      allow read: if hasPermission('inventory:read');
+      allow create: if hasPermission('inventory:write') && auditFieldsOnCreate();
+      allow update: if hasPermission('inventory:write') && auditFieldsOnUpdate();
+      allow delete: if isAdmin() && hasPermission('inventory:write');
+    }
+
+    // ─── stock_transactions ────────────────────────────────────
+
+    match /stock_transactions/{txnId} {
+      allow read: if hasPermission('stock_transactions:read');
+      allow create: if hasPermission('stock_transactions:write') && auditFieldsOnCreate();
+      allow update: if isAdmin() && hasPermission('stock_transactions:write') && auditFieldsOnUpdate();
+      allow delete: if false; // immutable ledger
+    }
+
+    // ─── quotations ────────────────────────────────────────────
+
+    match /quotations/{quotationId} {
+      allow read: if hasPermission('quotations:read');
+      allow create: if hasPermission('quotations:create') && auditFieldsOnCreate();
+      allow update: if hasPermission('quotations:write') && auditFieldsOnUpdate();
+      allow delete: if isAdmin() && hasPermission('quotations:write');
+    }
+
+    // ─── proforma_invoices ─────────────────────────────────────
+
+    match /proforma_invoices/{invoiceId} {
+      allow read: if hasPermission('proforma_invoices:read');
+      allow create: if hasPermission('proforma_invoices:write') && auditFieldsOnCreate();
+      allow update: if hasPermission('proforma_invoices:write') && auditFieldsOnUpdate();
+      allow delete: if isAdmin() && hasPermission('proforma_invoices:write');
+    }
+
+    // ─── sales_orders ──────────────────────────────────────────
+
+    match /sales_orders/{orderId} {
+      allow read: if hasPermission('sales_orders:read');
+      allow create: if hasPermission('sales_orders:create') && auditFieldsOnCreate();
+      allow update: if hasPermission('sales_orders:write') && auditFieldsOnUpdate();
+      allow delete: if isAdmin() && hasPermission('sales_orders:write');
+    }
+
+    // ─── payments ──────────────────────────────────────────────
+
+    match /payments/{paymentId} {
+      allow read: if hasPermission('payments:read');
+      allow create: if hasPermission('payments:write') && auditFieldsOnCreate();
+      allow update: if isAdmin() && hasPermission('payments:write') && auditFieldsOnUpdate();
+      allow delete: if false; // immutable financial record
+    }
+
+    // ─── receipts ──────────────────────────────────────────────
+
+    match /receipts/{receiptId} {
+      allow read: if hasPermission('receipts:read');
+      allow create: if hasPermission('receipts:write') && auditFieldsOnCreate();
+      allow update: if isAdmin() && hasPermission('receipts:write') && auditFieldsOnUpdate();
+      allow delete: if false; // immutable financial record
+    }
+
+    // ─── installment_plans ─────────────────────────────────────
+    // Schedules are updatable (not immutable) so cashiers can record
+    // installment payments against the plan as they come in.
+
+    match /installment_plans/{planId} {
+      allow read: if hasPermission('installment_plans:read');
+      allow create: if hasPermission('installment_plans:write') && auditFieldsOnCreate();
+      allow update: if hasPermission('installment_plans:write') && auditFieldsOnUpdate();
+      allow delete: if isAdmin() && hasPermission('installment_plans:write');
+    }
+
+    // ─── cash_closes (daily till / end-of-day) ─────────────────
+
+    match /cash_closes/{closeId} {
+      allow read: if hasPermission('cash_closes:read');
+      allow create: if hasPermission('cash_closes:write') && auditFieldsOnCreate();
+      allow update: if isAdmin() && hasPermission('cash_closes:write') && auditFieldsOnUpdate();
+      allow delete: if false; // immutable financial record
+    }
+
+    // ─── audit_logs ────────────────────────────────────────────
+
+    match /audit_logs/{logId} {
+      allow read: if hasPermission('audit_logs:read');
+      allow create: if (
+          (isActiveUser() || (isSignedIn() && !setupComplete()))
+          && auditFieldsOnCreate()
+        );
+      allow update, delete: if false; // append-only
+    }
+
+    // ─── settings ──────────────────────────────────────────────
+
+    match /settings/{settingId} {
+      // Company settings are readable so the app can detect setup status
+      // before authentication. Sensitive secrets must not be stored here.
+      allow get: if settingId == 'company' || isActiveUser();
+      allow list: if isActiveUser();
+
+      // Bootstrap company settings during first Super Admin setup
+      allow create: if isSignedIn()
+        && settingId == 'company'
+        && !setupComplete()
+        && request.resource.data.setupComplete == true
+        && auditFieldsOnCreate();
+
+      allow create: if hasPermission('settings:write') && auditFieldsOnCreate();
+      allow update: if hasPermission('settings:write') && auditFieldsOnUpdate();
+      allow delete: if isSuperAdmin();
+    }
+  }
+}

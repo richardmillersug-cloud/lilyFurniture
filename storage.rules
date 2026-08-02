@@ -1,0 +1,79 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userDoc() {
+      return firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return isSignedIn()
+        && firestore.exists(/databases/(default)/documents/users/$(request.auth.uid))
+        && userDoc().status == 'active';
+    }
+
+    function isSuperAdmin() {
+      return isActiveUser() && 'super_admin' in userDoc().roles;
+    }
+
+    function hasRole(role) {
+      return isActiveUser()
+        && 'roles' in userDoc()
+        && role in userDoc().roles;
+    }
+
+    function hasPermission(permission) {
+      return isActiveUser()
+        && (
+          isSuperAdmin()
+          || permission in userDoc().permissions
+          || (hasRole('cashier') && permission in [
+            'customers:read', 'customers:write', 'products:read',
+            'sales_orders:read', 'sales_orders:create', 'sales_orders:write',
+            'receipts:read', 'receipts:write'
+          ])
+        );
+    }
+
+    function isImage() {
+      return request.resource.contentType.matches('image/.*');
+    }
+
+    match /products/{productId}/{allPaths=**} {
+      allow read: if hasPermission('products:read');
+      allow write: if hasPermission('products:write')
+        && request.resource.size < 10 * 1024 * 1024
+        && isImage();
+    }
+
+    match /receipts/{receiptId}/{allPaths=**} {
+      allow read: if hasPermission('receipts:read');
+      allow write: if hasPermission('receipts:write')
+        && request.resource.size < 5 * 1024 * 1024;
+    }
+
+    // Brand assets — readable by signed-in staff; download URLs also work publicly
+    match /company/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow write: if hasPermission('settings:write')
+        && request.resource.size < 5 * 1024 * 1024
+        && isImage();
+    }
+
+    // Cashier order item photos (ground/online orders)
+    match /orders/{orderId}/{allPaths=**} {
+      allow read: if hasPermission('sales_orders:read');
+      allow write: if hasPermission('sales_orders:create')
+        && request.resource.size < 10 * 1024 * 1024
+        && isImage();
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
