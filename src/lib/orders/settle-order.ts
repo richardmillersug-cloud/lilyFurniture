@@ -26,7 +26,13 @@ export type SettleOrderParams = {
   orderId: string;
   order: Pick<
     SalesOrderDoc,
-    "number" | "customerId" | "branchId" | "grandTotal" | "amountPaid"
+    | "number"
+    | "customerId"
+    | "branchId"
+    | "grandTotal"
+    | "amountPaid"
+    | "customerSnapshot"
+    | "isWalkIn"
   >;
   settlement: OrderSettlementType;
   downPayment?: number;

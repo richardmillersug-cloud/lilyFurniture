@@ -131,7 +131,7 @@ export function OrderTrackingPage() {
     };
     for (const o of activeOrders) {
       const milestone = resolveTimelineMilestone(o);
-      if (milestone in base && milestone !== "all") {
+      if (milestone in base) {
         base[milestone as Exclude<QueueFilter, "all">] += 1;
       }
     }

@@ -114,7 +114,7 @@ export function StockManagementPage({
   );
 
   const childrenByParent = useMemo(() => {
-    const map = new Map<string, CategoryDoc & { id: string }[]>();
+    const map = new Map<string, (CategoryDoc & { id: string })[]>();
     for (const c of categories) {
       if (!c.parentId || c.isActive === false) continue;
       if (!categoryAppliesToKind(c, kind)) continue;
