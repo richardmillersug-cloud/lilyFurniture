@@ -4,11 +4,7 @@ Next.js operations platform for Lilly Furniture, connected to Firebase project *
 
 ## Firebase project
 
-| Field | Value |
-| --- | --- |
-| Project ID | `lily-furniture` |
-| Project number | `767479882134` |
-| Web app | Lilly Furniture Web |
+
 
 Services: Authentication, Cloud Firestore, Storage (Hosting optional).
 
